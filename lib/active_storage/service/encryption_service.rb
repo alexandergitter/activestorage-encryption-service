@@ -1,8 +1,10 @@
 require "active_storage/service"
-require "active_support/core_ext/numeric"
+require "activestorage-encryption-service"
 
 module ActiveStorage
   class Service::EncryptionService < Service
+    include ActiveStorageEncryptionService::Sensitive
+
     attr_reader :primary
     delegate :delete, :delete_prefixed, :exist?, :url, to: :@primary
 
@@ -13,81 +15,66 @@ module ActiveStorage
     end
 
     def initialize(primary:, encryption_key:)
+      unless encryption_key.is_a?(String) && encryption_key.match?(/\A[0-9a-fA-F]{64}\z/)
+        raise ArgumentError, "encryption_key must be a 64-character hexadecimal string"
+      end
+
       @primary = primary
-      @encryption_key = [encryption_key].pack("H*")
+      @kek = [encryption_key].pack("H*").freeze
     end
 
     def upload(key, io, checksum: nil, **options)
-      nonce = SecureRandom.random_bytes(8)
-      cipher = new_cipher(nonce: nonce)
-
-      cipher_io = ActiveStorageEncryptionService::CipherIO.new(io, cipher)
-      checksum = compute_checksum_in_chunks(cipher_io) if checksum.present?
-
-      @primary.upload key, cipher_io, checksum: checksum, **options
+      encrypted = ActiveStorageEncryptionService::EncryptingIO.new(io, @kek)
+      checksum = encrypted.compute_checksum(checksum) if checksum
+      @primary.upload key, encrypted, checksum: checksum, **options
     end
 
-    def download(key)
-      cipher = nil
-
-      if block_given?
-        @primary.download(key) do |chunk|
-          if cipher
-            yield cipher.decrypt(chunk)
-          else
-            header, data = split_header_and_data(chunk)
-            cipher = new_cipher(header: header)
-            yield cipher.decrypt(data)
-          end
-        end
-      else
-        header, data = split_header_and_data(@primary.download(key))
-        cipher = new_cipher(header: header)
-        cipher.decrypt(data)
+    def download(key, &block)
+      unless block
+        data = "".b
+        download(key) { |chunk| data << chunk }
+        return data
       end
+
+      stream = ActiveStorageEncryptionService::DecryptingStream.new(@kek)
+      @primary.download(key) { |bytes| stream.feed(bytes, &block) }
+      stream.finish!
     end
 
     def download_chunk(key, range)
-      header = download_header(key)
-      cipher = new_cipher(header: header)
-      cipher.seek(range.begin || 0)
+      bytes = @primary.download_chunk(key, 0...ActiveStorageEncryptionService::Header::SIZE)
+      decryptor = ActiveStorageEncryptionService::ChunkDecryptor.new(@kek, bytes)
+      header = decryptor.header
+      start, stop = range_bounds(range, header.plaintext_size)
+      return "".b if start >= stop
 
-      header_adjusted_range = Range.new(
-        range.begin&.+(ActiveStorageEncryptionService::HEADER_SIZE),
-        range.end&.+(ActiveStorageEncryptionService::HEADER_SIZE),
-        range.exclude_end?
-      )
+      first = start / header.chunk_size
+      last = (stop - 1) / header.chunk_size
+      offsets = header.ciphertext_offset(first)...header.ciphertext_offset(last + 1)
+      data = @primary.download_chunk(key, offsets)
+      raise ActiveStorage::IntegrityError unless data&.bytesize == offsets.size
 
-      cipher.decrypt(@primary.download_chunk(key, header_adjusted_range))
+      result = "".b
+      (first..last).each do |index|
+        offset = header.ciphertext_offset(index) - offsets.begin
+        record = data.byteslice(offset, header.encrypted_chunk_size(index))
+        chunk = decryptor.decrypt(record, index)
+        skip = index == first ? start % header.chunk_size : 0
+        result << chunk.byteslice(skip, stop - start - result.bytesize)
+      end
+      result
     end
 
     private
 
-    def new_cipher(header: nil, nonce: nil)
-      ActiveStorageEncryptionService::ChaCha20Cipher.new(@encryption_key, header: header, nonce: nonce)
-    end
-
-    def compute_checksum_in_chunks(io)
-      raise ArgumentError, "io must be rewindable" unless io.respond_to?(:rewind)
-
-      OpenSSL::Digest::MD5.new.tap do |checksum|
-        read_buffer = "".b
-        while io.read(5.megabytes, read_buffer)
-          checksum << read_buffer
-        end
-
-        io.rewind
-      end.base64digest
-    end
-
-    def download_header(key)
-      @primary.download_chunk(key, 0...ActiveStorageEncryptionService::HEADER_SIZE)
-    end
-
-    def split_header_and_data(data)
-      header = data[0...ActiveStorageEncryptionService::HEADER_SIZE]
-      data = data[ActiveStorageEncryptionService::HEADER_SIZE..]
-      [header, data]
+    # Normalize to a half-open interval before rounding to chunk boundaries.
+    def range_bounds(range, size)
+      start = range.begin || 0
+      stop = range.end || size
+      start += size if start.negative?
+      stop += size if stop.negative?
+      stop += 1 if range.end && !range.exclude_end?
+      [[start, 0].max, [stop, size].min]
     end
   end
 end

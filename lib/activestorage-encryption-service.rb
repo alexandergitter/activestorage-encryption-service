@@ -1,9 +1,11 @@
-require "active_support/core_ext/module"
-require "ruby-chacha20"
-require_relative "activestorage_encryption_service/version"
-require_relative "activestorage_encryption_service/cipher_io"
-require_relative "activestorage_encryption_service/chacha20_cipher"
+require "active_storage/errors"
+require "openssl"
+require "securerandom"
 
-module ActiveStorageEncryptionService
-  HEADER_SIZE = 200
-end
+require_relative "activestorage_encryption_service/version"
+require_relative "activestorage_encryption_service/sensitive"
+require_relative "activestorage_encryption_service/header"
+require_relative "activestorage_encryption_service/chunk_encryptor"
+require_relative "activestorage_encryption_service/chunk_decryptor"
+require_relative "activestorage_encryption_service/encrypting_io"
+require_relative "activestorage_encryption_service/decrypting_stream"
